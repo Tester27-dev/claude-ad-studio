@@ -1,0 +1,22 @@
+{
+  "name": "claude-ad-studio",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "assets": "python scripts/generate_product_clip.py && python scripts/generate_audio.py",
+    "studio": "remotion studio src/index.ts",
+    "render": "remotion render src/index.ts AdVideo out/ad-video.mp4",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fontsource-variable/archivo": "5.3.1",
+    "@remotion/cli": "4.0.551",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "remotion": "4.0.551"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.4",
+    "typescript": "5.9.3"
+  }
+}
