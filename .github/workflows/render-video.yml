@@ -36,12 +36,14 @@ jobs:
       - name: Install Node packages
         run: npm install --no-audit --no-fund
 
-      - name: Generate product photo and clip
+      - name: Generate three product shots
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: python scripts/generate_product_clip.py
 
       - name: Generate soundtrack
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: python scripts/generate_audio.py
 
       - name: Type check

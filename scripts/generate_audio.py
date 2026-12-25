@@ -1,132 +1,177 @@
 #!/usr/bin/env python3
-"""Synthesize public/bgm.mp3: 10 s, 120 BPM electronic beat with whooshes on the cuts.
+"""Make public/bgm.mp3: a 10 s luxury-tech music bed with fades.
 
-Standard library only (plus ffmpeg for the MP3). Output is deterministic.
+First choice is AI music from a Hugging Face Space. If that fails, a real CC0
+track is downloaded. Nothing is synthesized locally: if both fail, the build fails.
 """
-import math
-import random
+import hashlib
+import os
+import re
 import subprocess
 import sys
 import tempfile
-import wave
-from array import array
+import urllib.request
 from pathlib import Path
 
 OUT = Path(__file__).resolve().parents[1] / "public" / "bgm.mp3"
-RATE = 44100
-SECONDS = 10.0
-BEAT = 0.5  # 120 BPM
-CUTS = (3.0, 5.0, 7.0)  # frames 90, 150, 210 in src/AdVideo.tsx
-N = int(RATE * SECONDS)
-TAU = 2 * math.pi
+TOKEN = os.environ.get("HF_TOKEN") or None
+TIMEOUT = int(os.environ.get("HF_TIMEOUT", "300"))
+LENGTH = 10
+PROMPT = (
+    "instrumental, modern minimal electronic, deep sub bass, crisp clean drums, soft warm "
+    "synth pads, sleek luxury tech commercial, polished studio mix, steady groove, 120 bpm"
+)
+MUSIC_SPACES = ["ACE-Step/ACE-Step", "ACE-Step/Ace-Step-v1.5", "facebook/MusicGen"]
+ENDPOINTS = ["/__call__", "/generate", "/text2music", "/generate_music", "/predict_batched", "/predict"]
 
-rng = random.Random(7)
-drums = [0.0] * N
-music = [0.0] * N
-
-
-def add(track, start, length, fn):
-    first = int(start * RATE)
-    for i in range(int(length * RATE)):
-        j = first + i
-        if 0 <= j < N:
-            track[j] += fn(i / RATE)
-
-
-def kick(t0):
-    phase = [0.0]
-
-    def fn(t):
-        phase[0] += TAU * (48 + 110 * math.exp(-t * 32)) / RATE
-        return 0.9 * math.sin(phase[0]) * math.exp(-t * 11)
-
-    add(drums, t0, 0.35, fn)
+# Listed as CC0 1.0 in the source repo's catalog/tracks.csv. Pinned by commit and checksum.
+REPO = "Arnav12S/music-files"
+COMMIT = "918e2244af2a5eaa16149ad0966143496aa0ae06"
+FOLDER = "02%20Chill%20House%20%26%20Lounge"
+TRACKS = [
+    # title, file, start second, sha256
+    ("Corporate Music Zone - Horizons", "Corporate%20Music%20Zone%20-%20Horizons.mp3", 90,
+     "a9952e80c1bb5c11a3948d0317d93e6929762a3069914cc7f295469625505459"),
+    ("HoliznaCC0 - Advertisements", "HoliznaCC0%20-%20Advertisements.mp3", 20,
+     "a64f13ec7490732c91da837d555916c7f0107889ee8fe2421de4882a8e5530fd"),
+]
+MIRRORS = [
+    f"https://raw.githubusercontent.com/{REPO}/{COMMIT}",
+    f"https://cdn.jsdelivr.net/gh/{REPO}@{COMMIT}",
+]
 
 
-def noise(t0, length, gain, decay):
-    last = [0.0]
-
-    def fn(t):
-        white = rng.uniform(-1, 1)
-        high = white - last[0]  # crude high-pass
-        last[0] = white
-        return gain * high * math.exp(-t * decay)
-
-    add(drums, t0, length, fn)
+def log(message):
+    print(message, flush=True)
 
 
-def bass(t0, freq):
-    def fn(t):
-        tone = math.sin(TAU * freq * t) + 0.35 * math.sin(TAU * 2 * freq * t)
-        return 0.30 * math.tanh(1.8 * tone) * min(1, t * 200) * math.exp(-t * 5)
-
-    add(music, t0, 0.24, fn)
-
-
-def pluck(t0, freq):
-    def fn(t):
-        saw = sum(math.sin(TAU * freq * k * t) / k for k in range(1, 6))
-        return 0.09 * saw * min(1, t * 300) * math.exp(-t * 14)
-
-    add(music, t0, 0.25, fn)
+def report(source, is_fallback):
+    line = f"Music: {source}"
+    log(("::warning::" if is_fallback else "") + line)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write(f"- {line}{' (fallback)' if is_fallback else ''}\n")
 
 
-def whoosh(peak):
-    state = [0.0, 0.0]
-
-    def fn(t):
-        x = t - 0.45  # 0 at the cut
-        env = math.exp(x * 9) if x < 0 else math.exp(-x * 20)
-        cutoff = 400 + 7600 * min(1.0, t / 0.45) ** 2
-        a = 1 - math.exp(-TAU * cutoff / RATE)
-        state[0] += a * (rng.uniform(-1, 1) - state[0])
-        state[1] += a * (state[0] - state[1])
-        return 1.1 * env * state[1]
-
-    add(drums, peak - 0.45, 0.65, fn)
+def check_audio(path):
+    """Reject files that are too short or close to silent."""
+    probe = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-i", str(path), "-vn", "-af", "volumedetect", "-f", "null", "-"],
+        check=True, capture_output=True, text=True,
+    ).stderr
+    h, m, s = re.search(r"Duration: (\d+):(\d+):([\d.]+)", probe).groups()
+    seconds = int(h) * 3600 + int(m) * 60 + float(s)
+    mean = float(re.search(r"mean_volume: (-?[\d.]+) dB", probe).group(1))
+    if seconds < LENGTH or mean < -40:
+        raise ValueError(f"unusable audio: {seconds:.1f}s, mean {mean} dB")
 
 
-roots = [55.0, 43.65, 65.41, 49.0]  # A, F, C, G
-chords = [(440, 523.25, 659.25), (349.23, 440, 523.25),
-          (392, 523.25, 659.25), (392, 493.88, 587.33)]
+def master(source, start):
+    """Cut 10 s, level it, fade in and out."""
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-ss", str(start), "-t", str(LENGTH),
+         "-i", str(source), "-vn", "-af",
+         "loudnorm=I=-16:TP=-1.5:LRA=11,afade=t=in:d=0.5,"
+         f"afade=t=out:st={LENGTH - 1.5}:d=1.5",
+         "-ar", "44100", "-ac", "2", "-b:a", "192k", str(OUT)],
+        check=True,
+    )
 
-for beat in range(int(SECONDS / BEAT)):
-    t = beat * BEAT
-    bar = (beat // 4) % 4
-    kick(t)
-    noise(t + BEAT / 2, 0.08, 0.22, 55)
-    noise(t + BEAT / 4, 0.03, 0.08, 120)
-    noise(t + 3 * BEAT / 4, 0.03, 0.08, 120)
-    if beat % 2 == 1:
-        noise(t, 0.16, 0.30, 26)  # clap
-    bass(t + BEAT / 4, roots[bar])
-    bass(t + BEAT / 2, roots[bar] * 2)
-    for step in range(4):
-        pluck(t + step * BEAT / 4, chords[bar][(beat * 4 + step) % 3] * (2 if step == 3 else 1))
 
-for cut in CUTS:
-    whoosh(cut)
+def build_arguments(parameters):
+    arguments, has_prompt = {}, False
+    for p in parameters:
+        name = p.get("parameter_name") or ""
+        low = name.lower()
+        if "lyric" in low and "scale" not in low and p.get("component") in ("Textbox", "Code"):
+            arguments[name] = "[instrumental]"
+        elif low in ("prompt", "caption", "captions", "tags", "text", "texts", "description"):
+            arguments[name], has_prompt = PROMPT, True
+        elif low in ("audio_duration", "duration", "duration_seconds"):
+            arguments[name] = 12
+        elif low == "instrumental":
+            arguments[name] = True
+        elif not p.get("parameter_has_default", False):
+            arguments[name] = None
+    if not has_prompt:
+        raise RuntimeError("endpoint has no prompt input")
+    return arguments
 
-mix = []
-for i in range(N):
-    since_beat = (i / RATE) % BEAT
-    duck = 1 - 0.65 * math.exp(-since_beat * 14)  # sidechain pump
-    fade = min(1.0, i / (0.02 * RATE), (N - i) / (0.6 * RATE))
-    mix.append(math.tanh(drums[i] + music[i] * duck) * fade)
 
-peak = max(abs(v) for v in mix) or 1.0
-pcm = array("h", (int(v / peak * 0.92 * 32767) for v in mix))
-if sys.byteorder == "big":
-    pcm.byteswap()
+def find_audio(value):
+    if isinstance(value, str):
+        is_media = value.lower().endswith((".wav", ".mp3", ".flac", ".ogg", ".m4a", ".mp4"))
+        return value if is_media and Path(value).exists() else None
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            found = find_audio(item)
+            if found:
+                return found
+    return None
 
-OUT.parent.mkdir(parents=True, exist_ok=True)
-with tempfile.TemporaryDirectory() as tmp:
-    wav = Path(tmp) / "bgm.wav"
-    with wave.open(str(wav), "wb") as handle:
-        handle.setnchannels(1)
-        handle.setsampwidth(2)
-        handle.setframerate(RATE)
-        handle.writeframes(pcm.tobytes())
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(wav),
-                    "-ac", "2", "-b:a", "192k", str(OUT)], check=True)
-print(f"Wrote {OUT}")
+
+def music_from_space(space):
+    from gradio_client import Client
+
+    with tempfile.TemporaryDirectory() as downloads:
+        client = Client(space, token=TOKEN, verbose=False, download_files=downloads)
+        endpoints = client.view_api(return_format="dict", print_info=False)["named_endpoints"]
+        api_name = next((n for n in ENDPOINTS if n in endpoints), None)
+        if not api_name:
+            raise RuntimeError(f"no known music endpoint, found {list(endpoints)[:10]}")
+        job = client.submit(api_name=api_name, **build_arguments(endpoints[api_name]["parameters"]))
+        try:
+            result = job.result(timeout=TIMEOUT)
+        except BaseException:
+            job.cancel()
+            raise
+        audio = find_audio(result)
+        if not audio:
+            raise RuntimeError(f"no audio in result: {str(result)[:200]}")
+        check_audio(audio)
+        master(audio, 0)
+
+
+def music_from_download(url, start, sha256):
+    request = urllib.request.Request(url, headers={"User-Agent": "claude-ad-studio"})
+    with urllib.request.urlopen(request, timeout=90) as response:
+        data = response.read()
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError("checksum mismatch")
+    with tempfile.TemporaryDirectory() as tmp:
+        track = Path(tmp) / "track.mp3"
+        track.write_bytes(data)
+        check_audio(track)
+        master(track, start)
+
+
+def main():
+    OUT.unlink(missing_ok=True)
+    for space in MUSIC_SPACES:
+        try:
+            log(f"Generating music with {space}...")
+            music_from_space(space)
+            report(f"AI music from {space}", False)
+            return
+        except Exception as error:
+            log(f"  failed: {type(error).__name__}: {str(error)[:300]}")
+    for title, name, start, sha256 in TRACKS:
+        for mirror in MIRRORS:
+            try:
+                log(f"Downloading {title}...")
+                music_from_download(f"{mirror}/{FOLDER}/{name}", start, sha256)
+                report(f"CC0 track {title}", True)
+                return
+            except Exception as error:
+                log(f"  failed: {type(error).__name__}: {str(error)[:300]}")
+    sys.exit("No music source worked; refusing to synthesize a substitute.")
+
+
+if __name__ == "__main__":
+    main()
+    sys.stdout.flush()
+    os._exit(0)  # do not wait on a stuck gradio_client worker thread

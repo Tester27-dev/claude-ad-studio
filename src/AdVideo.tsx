@@ -7,6 +7,7 @@ import {
   interpolate,
   OffthreadVideo,
   Sequence,
+  Series,
   spring,
   staticFile,
   useCurrentFrame,
@@ -88,7 +89,7 @@ const Headline: React.FC<{ lines: string[]; size: number }> = ({ lines, size }) 
 };
 
 const Hook: React.FC = () => (
-  <AbsoluteFill style={{ ...SAFE_BOX, opacity: useExit(90) }}>
+  <AbsoluteFill style={{ ...SAFE_BOX, opacity: useExit(105) }}>
     <Headline lines={COPY.hook} size={138} />
   </AbsoluteFill>
 );
@@ -117,7 +118,7 @@ const FeatureCard: React.FC<{ title: string; body: string; delay: number }> = ({
 };
 
 const Features: React.FC = () => (
-  <AbsoluteFill style={{ ...SAFE_BOX, justifyContent: "space-between", opacity: useExit(120) }}>
+  <AbsoluteFill style={{ ...SAFE_BOX, justifyContent: "space-between", opacity: useExit(105) }}>
     <Headline lines={COPY.featureTitle} size={88} />
     <div style={{ display: "flex", flexDirection: "column", gap: 22 }}>
       {COPY.features.map((feature, i) => (
@@ -147,7 +148,7 @@ const CallToAction: React.FC = () => {
           fontWeight: 800,
           fontStretch: "115%",
           background: `linear-gradient(100deg, ${SAPPHIRE}, #1B4FD8)`,
-          boxShadow: `0 0 70px rgba(61, 123, 255, 0.6)`,
+          boxShadow: `0 14px 36px rgba(0, 0, 0, 0.5)`,
         }}
       >
         {COPY.ctaButton}
@@ -156,45 +157,26 @@ const CallToAction: React.FC = () => {
   );
 };
 
-// The 5 s clip plays twice. The second pass is framed tighter so it reads as a new shot.
-const Background: React.FC = () => {
-  const frame = useCurrentFrame();
-  const scale =
-    frame < 150
-      ? interpolate(frame, [0, 150], [1, 1.04])
-      : interpolate(frame, [150, 300], [1.18, 1.08]);
-  const video = (
-    <OffthreadVideo
-      muted
-      src={staticFile("product-clip.mp4")}
-      style={{ width: "100%", height: "100%", objectFit: "cover" }}
-    />
-  );
-  return (
-    <AbsoluteFill style={{ transform: `scale(${scale})` }}>
-      <Sequence durationInFrames={150}>{video}</Sequence>
-      <Sequence from={150}>{video}</Sequence>
-    </AbsoluteFill>
-  );
-};
+// Three separate shots with hard cuts. 105 + 105 + 90 = 300 frames.
+const SHOTS = [
+  { file: "shot1.mp4", frames: 105 },
+  { file: "shot2.mp4", frames: 105 },
+  { file: "shot3.mp4", frames: 90 },
+];
 
-// A sapphire light sweep on each whoosh in scripts/generate_audio.py.
-const LightSweep: React.FC<{ at: number }> = ({ at }) => {
-  const frame = useCurrentFrame();
-  if (Math.abs(frame - at) > 8) return null;
-  const x = interpolate(frame, [at - 8, at + 8], [-130, 130]);
-  const opacity = interpolate(frame, [at - 8, at, at + 8], [0, 1, 0]);
-  return (
-    <AbsoluteFill
-      style={{
-        opacity,
-        transform: `translateX(${x}%)`,
-        background: `linear-gradient(105deg, transparent 20%, ${SAPPHIRE}aa 42%, #fff 50%, ${SAPPHIRE}aa 58%, transparent 80%)`,
-        mixBlendMode: "screen",
-      }}
-    />
-  );
-};
+const Background: React.FC = () => (
+  <Series>
+    {SHOTS.map((shot) => (
+      <Series.Sequence key={shot.file} durationInFrames={shot.frames}>
+        <OffthreadVideo
+          muted
+          src={staticFile(shot.file)}
+          style={{ width: "100%", height: "100%", objectFit: "cover" }}
+        />
+      </Series.Sequence>
+    ))}
+  </Series>
+);
 
 const useArchivo = () => {
   const { delayRender, continueRender, cancelRender } = useDelayRender();
@@ -215,21 +197,18 @@ export const AdVideo: React.FC = () => {
       {/* Keeps text readable over any generated footage */}
       <AbsoluteFill
         style={{
-          background: `linear-gradient(180deg, ${INK}e6 0%, ${INK}00 34%, ${INK}00 55%, ${INK}f2 100%)`,
+          background: `linear-gradient(180deg, ${INK}f2 0%, ${INK}b3 20%, ${INK}00 38%, ${INK}00 55%, ${INK}f2 100%)`,
         }}
       />
-      <Sequence durationInFrames={90}>
+      <Sequence durationInFrames={105}>
         <Hook />
       </Sequence>
-      <Sequence from={90} durationInFrames={120}>
+      <Sequence from={105} durationInFrames={105}>
         <Features />
       </Sequence>
       <Sequence from={210}>
         <CallToAction />
       </Sequence>
-      <LightSweep at={90} />
-      <LightSweep at={150} />
-      <LightSweep at={210} />
       <Audio src={staticFile("bgm.mp3")} />
     </AbsoluteFill>
   );

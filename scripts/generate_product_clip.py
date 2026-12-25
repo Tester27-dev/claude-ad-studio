@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Hands-free product photo -> 5 s vertical product video.
+"""Hands-free product photos -> three 3.5 s vertical product shots.
 
-Step A: assets/product.png       (kept if it already exists)
-Step B: public/product-clip.mp4  (always rebuilt, 1080x1920, exactly 5 s)
+Step A: assets/shot{1,2,3}.png  (each kept if it already exists)
+Step B: public/shot{1,2,3}.mp4  (1080x1920, exactly 3.5 s each)
 
 Every remote step has a fallback, and the run summary says which one was used.
 """
@@ -19,33 +19,63 @@ from pathlib import Path
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
-PHOTO = ROOT / "assets" / "product.png"
-CLIP = ROOT / "public" / "product-clip.mp4"
 TOKEN = os.environ.get("HF_TOKEN") or None
 
-WIDTH, HEIGHT, SECONDS = 768, 1344, 5
-GEN_TIMEOUT = int(os.environ.get("HF_TIMEOUT", "420"))
+WIDTH, HEIGHT, SECONDS = 768, 1344, 3.5
+GEN_TIMEOUT = int(os.environ.get("HF_TIMEOUT", "300"))
+SEED = 7
 
-PHOTO_PROMPT = (
-    "Crisp photorealistic commercial studio product photograph of a sleek matte-black "
-    "titanium AI smartwatch with a glowing sapphire display on a dark reflective pedestal "
-    "with dramatic rim lighting. Vertical composition, watch centered with space above and "
-    "below, deep black background, 85mm lens, sharp focus, no text, no logos, no people."
+# Repeated word for word in every prompt. Text-to-image cannot guarantee the identical
+# object across three pictures, so the description is kept as specific as possible.
+WATCH = (
+    "one premium AI smartwatch with a rounded-square matte-black titanium case, brushed "
+    "titanium bezel, a single knurled digital crown on the right side, curved sapphire glass "
+    "over a full digital OLED screen showing thin glowing sapphire-blue concentric rings and "
+    "white digits, no analog hands, plain dark black silicone strap"
 )
-MOTION_PROMPT = (
-    "Slow cinematic camera push-in toward the smartwatch, rim light glides across the "
-    "titanium case, the display glows softly, the watch stays still and rigid, "
-    "premium studio commercial"
+STYLE = (
+    "photorealistic commercial studio product photography, deep black background, cool blue "
+    "and soft white rim lighting, sharp focus, vertical composition, no text, no logos, no people"
 )
-NEGATIVE_PROMPT = "warping, morphing, deformed, extra objects, text, watermark, flicker, blurry, hands"
+KEEP = "the watch stays rigid and unchanged, premium studio commercial"
+SHOTS = [
+    {
+        "name": "shot1",
+        "photo": f"Dramatic wide hero shot of {WATCH}, standing on a dark reflective stone "
+                 f"pedestal, seen from the front with generous space around it, {STYLE}",
+        "motion": f"slow cinematic camera push-in, rim light glides across the case, {KEEP}",
+    },
+    {
+        "name": "shot2",
+        "photo": f"Extreme macro close-up of the glowing sapphire glass dial and brushed titanium "
+                 f"bezel of {WATCH}, the screen fills most of the frame, shallow depth of field, {STYLE}",
+        "motion": f"very slow macro camera drift, a soft reflection moves over the glass, {KEEP}",
+    },
+    {
+        "name": "shot3",
+        "photo": f"Sleek three-quarter side-profile shot of {WATCH}, highlighting the machined crown, "
+                 f"the thin case and the dark strap, {STYLE}",
+        "motion": f"slow gentle camera orbit of a few degrees, light runs along the thin side, {KEEP}",
+    },
+]
+NEGATIVE_PROMPT = (
+    "warping, morphing, deformed, analog hands, extra objects, text, watermark, flicker, "
+    "blurry, hands, lens flare, light streaks"
+)
 
-# The first name in each pair of families is the model that was asked for. Those are
-# model repos today, so the Spaces that actually serve the model follow them.
-# Only add Spaces you trust: your HF token is sent to the Space being called.
+
+def photo_path(shot: dict) -> Path:
+    return ROOT / "assets" / f"{shot['name']}.png"
+
+
+def clip_path(shot: dict) -> Path:
+    return ROOT / "public" / f"{shot['name']}.mp4"
+
+
+# The first Space is the Wan 2.2 A14B one that works. Only add Spaces you trust:
+# your HF token is sent to the Space being called.
 VIDEO_SPACES = [
-    "Wan-AI/Wan2.2-I2V-A14B",
     "zerogpu-aoti/wan2-2-fp8da-aoti-faster",
-    "Lightricks/LTX-Video",
     "Lightricks/ltx-video-distilled",
 ]
 
@@ -63,24 +93,24 @@ def report(step: str, source: str, is_fallback: bool) -> None:
             handle.write(f"- {line}{' (fallback)' if is_fallback else ''}\n")
 
 
-# ---------------------------------------------------------------- Step A: photo
+# ---------------------------------------------------------------- Step A: photos
 
-def save_photo(image: Image.Image) -> None:
+def save_photo(image: Image.Image, path: Path) -> None:
     image = image.convert("RGB")
     if min(image.size) < 512:
         raise ValueError(f"image too small: {image.size}")
     if not image.getbbox():
         raise ValueError("image is completely black")
-    PHOTO.parent.mkdir(parents=True, exist_ok=True)
-    image.save(PHOTO, "PNG")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image.save(path, "PNG")
 
 
-def photo_from_space() -> None:
+def photo_from_space(shot: dict) -> None:
     from gradio_client import Client
 
     client = Client("black-forest-labs/FLUX.1-schnell", token=TOKEN, verbose=False)
     job = client.submit(
-        prompt=PHOTO_PROMPT, seed=7, randomize_seed=False,
+        prompt=shot["photo"], seed=SEED, randomize_seed=False,
         width=WIDTH, height=HEIGHT, num_inference_steps=4, api_name="/infer",
     )
     try:
@@ -92,22 +122,22 @@ def photo_from_space() -> None:
     if isinstance(item, dict):
         item = item.get("path") or item.get("url")
     with Image.open(item) as image:
-        save_photo(image)
+        save_photo(image, photo_path(shot))
 
 
-def photo_from_inference_api() -> None:
+def photo_from_inference_api(shot: dict) -> None:
     from huggingface_hub import InferenceClient
 
     if not TOKEN:
         raise RuntimeError("HF_TOKEN is not set")
     client = InferenceClient(token=TOKEN, timeout=180)
     save_photo(client.text_to_image(
-        PHOTO_PROMPT, model="black-forest-labs/FLUX.1-schnell",
-        width=WIDTH, height=HEIGHT, num_inference_steps=4,
-    ))
+        shot["photo"], model="black-forest-labs/FLUX.1-schnell",
+        width=WIDTH, height=HEIGHT, num_inference_steps=4, seed=SEED,
+    ), photo_path(shot))
 
 
-def photo_from_pillow() -> None:
+def pillow_render() -> Image.Image:
     """Offline studio-style render, drawn at 2x and downsampled for clean edges."""
     s = 2
     w, h = WIDTH * s, HEIGHT * s
@@ -177,27 +207,35 @@ def photo_from_pillow() -> None:
     img = glow(img, (60, 500, 150, 820), (16, 45, 110), 45)
     img = glow(img, (630, 420, 700, 760), (40, 45, 60), 45)
 
-    save_photo(img.resize((WIDTH, HEIGHT), Image.LANCZOS))
+    return img.resize((WIDTH, HEIGHT), Image.LANCZOS)
 
 
-def ensure_photo() -> None:
-    if PHOTO.exists():
-        report("Product photo", "existing assets/product.png", False)
+def photo_from_pillow(shot: dict) -> None:
+    """Three framings of the drawn watch: full, dial close-up, crown side."""
+    crops = {"shot1": (0, 0, 768, 1344), "shot2": (224, 431, 544, 991), "shot3": (330, 365, 730, 1065)}
+    image = pillow_render().crop(crops[shot["name"]]).resize((WIDTH, HEIGHT), Image.LANCZOS)
+    save_photo(image, photo_path(shot))
+
+
+def ensure_photo(shot: dict) -> None:
+    step = f"{shot['name']} photo"
+    if photo_path(shot).exists():
+        report(step, "existing file", False)
         return
     attempts = [
         ("FLUX.1-schnell Space", photo_from_space, False),
         ("FLUX.1-schnell Inference API", photo_from_inference_api, False),
-        ("Pillow studio render", photo_from_pillow, True),
+        ("Pillow drawn render", photo_from_pillow, True),
     ]
     for name, function, is_fallback in attempts:
         try:
-            log(f"Generating product photo with {name}...")
-            function()
-            report("Product photo", name, is_fallback)
+            log(f"Generating {step} with {name}...")
+            function(shot)
+            report(step, name, is_fallback)
             return
         except Exception as error:  # any remote failure moves on to the next option
             log(f"  {name} failed: {type(error).__name__}: {str(error)[:300]}")
-    raise RuntimeError("could not create a product photo")
+    raise RuntimeError(f"could not create {step}")
 
 
 # ---------------------------------------------------------------- Step B: video
@@ -219,17 +257,17 @@ ENCODE = ["-an", "-c:v", "libx264", "-preset", "medium", "-crf", "17",
           "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
 
 
-def normalize(source: Path) -> None:
-    """Cover-crop to 1080x1920, 30 fps, exactly 5 s (holds the last frame if short)."""
+def normalize(source: Path, target: Path) -> None:
+    """Cover-crop to 1080x1920, 30 fps, exactly 3.5 s (holds the last frame if short)."""
     if duration_of(source) < 1.0:
         raise ValueError("generated video is shorter than 1 second")
     ffmpeg("-i", str(source), "-vf",
            "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,"
-           "crop=1080:1920,setsar=1,fps=30,tpad=stop_mode=clone:stop_duration=5",
-           "-t", str(SECONDS), *ENCODE, str(CLIP))
+           f"crop=1080:1920,setsar=1,fps=30,tpad=stop_mode=clone:stop_duration={SECONDS}",
+           "-t", str(SECONDS), *ENCODE, str(target))
 
 
-def build_arguments(parameters: list[dict]) -> dict:
+def build_arguments(parameters: list[dict], shot: dict) -> dict:
     """Match whatever inputs the Space currently exposes, by name."""
     from gradio_client import handle_file
 
@@ -240,12 +278,12 @@ def build_arguments(parameters: list[dict]) -> dict:
         low = name.lower()
         has_default = p.get("parameter_has_default", False)
         if not image_used and p.get("component") == "Image" and "last" not in low:
-            arguments[name] = handle_file(str(PHOTO))
+            arguments[name] = handle_file(str(photo_path(shot)))
             image_used = True
         elif "negative" in low:
             arguments[name] = NEGATIVE_PROMPT
         elif "prompt" in low:
-            arguments[name] = MOTION_PROMPT
+            arguments[name] = shot["motion"]
         elif "duration" in low:
             arguments[name] = SECONDS
         elif low == "height_ui":
@@ -278,7 +316,7 @@ def find_video(value) -> Path | None:
     return None
 
 
-def video_from_space(space: str) -> None:
+def video_from_space(space: str, shot: dict) -> None:
     from gradio_client import Client
 
     with tempfile.TemporaryDirectory() as downloads:
@@ -288,7 +326,7 @@ def video_from_space(space: str) -> None:
         api_name = next((n for n in preferred if n in endpoints), None)
         if not api_name:
             raise RuntimeError(f"no known video endpoint, found {list(endpoints)}")
-        job = client.submit(api_name=api_name, **build_arguments(endpoints[api_name]["parameters"]))
+        job = client.submit(api_name=api_name, **build_arguments(endpoints[api_name]["parameters"], shot))
         try:
             result = job.result(timeout=GEN_TIMEOUT)
         except BaseException:
@@ -297,39 +335,53 @@ def video_from_space(space: str) -> None:
         video = find_video(result)
         if not video:
             raise RuntimeError(f"no video in result: {str(result)[:200]}")
-        normalize(video)
+        normalize(video, clip_path(shot))
 
 
-def video_from_ffmpeg() -> None:
-    """Eased 60 fps studio push-in. Upscales first so zoompan does not jitter."""
-    frames = SECONDS * 60
+def video_from_ffmpeg(shot: dict) -> None:
+    """Eased 60 fps camera move on the still. Upscales first so zoompan does not jitter."""
+    frames = int(SECONDS * 60)
     t = f"(on/{frames - 1})"
-    zoom = f"1+0.14*{t}*{t}*(3-2*{t})"
-    ffmpeg("-i", str(PHOTO), "-vf",
+    ease = f"{t}*{t}*(3-2*{t})"
+    centre_x, centre_y = "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
+    zoom, x = {
+        "shot1": (f"1+0.12*{ease}", centre_x),                      # push in
+        "shot2": (f"1.14-0.12*{ease}", centre_x),                   # pull back
+        "shot3": ("1.10", f"(iw-iw/zoom)*(0.2+0.6*{ease})"),        # slide across
+    }[shot["name"]]
+    ffmpeg("-i", str(photo_path(shot)), "-vf",
            "scale=2160:3840:force_original_aspect_ratio=increase:flags=lanczos,crop=2160:3840,"
-           f"zoompan=z='{zoom}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-           f":d={frames}:s=1080x1920:fps=60,setsar=1",
-           "-frames:v", str(frames), *ENCODE, str(CLIP))
+           f"zoompan=z='{zoom}':x='{x}':y='{centre_y}':d={frames}:s=1080x1920:fps=60,setsar=1",
+           "-frames:v", str(frames), *ENCODE, str(clip_path(shot)))
 
 
-def make_clip() -> None:
-    CLIP.parent.mkdir(parents=True, exist_ok=True)
+def make_clip(shot: dict, dead: set[str]) -> None:
+    """`dead` carries Spaces that already failed for good, so later shots skip them."""
+    clip_path(shot).parent.mkdir(parents=True, exist_ok=True)
+    step = f"{shot['name']} video"
     for space in VIDEO_SPACES:
+        if space in dead:
+            continue
         for attempt in (1, 2):
             try:
-                log(f"Animating with {space} (attempt {attempt})...")
-                video_from_space(space)
-                report("Product video", space, False)
+                log(f"Animating {shot['name']} with {space} (attempt {attempt})...")
+                video_from_space(space, shot)
+                report(step, space, False)
                 return
             except Exception as error:
                 message = f"{type(error).__name__}: {str(error)[:300]}"
                 log(f"  failed: {message}")
-                # A second try only helps with dropped sessions, not quota or missing Spaces.
-                if any(k in message.lower() for k in ("quota", "not found", "repository", "404", "timeout")):
+                low = message.lower()
+                if "quota" in low or "runs limit" in low:
+                    dead.update(VIDEO_SPACES)  # the quota is per account, not per Space
+                    break
+                # A retry only helps with dropped sessions.
+                if attempt == 2 or any(k in low for k in ("not found", "repository", "404", "timeout")):
+                    dead.add(space)
                     break
                 time.sleep(5)
-    video_from_ffmpeg()
-    report("Product video", "ffmpeg camera push-in (no AI motion)", True)
+    video_from_ffmpeg(shot)
+    report(step, "ffmpeg camera move (no AI motion)", True)
 
 
 def main() -> None:
@@ -337,9 +389,12 @@ def main() -> None:
         sys.exit("ffmpeg and ffprobe are required")
     if not TOKEN:
         log("::warning::HF_TOKEN is not set, using anonymous Hugging Face quota")
-    ensure_photo()
-    make_clip()
-    log(f"Done: {CLIP} ({duration_of(CLIP):.2f}s)")
+    for shot in SHOTS:
+        ensure_photo(shot)
+    dead: set[str] = set()
+    for shot in SHOTS:
+        make_clip(shot, dead)
+        log(f"Done: {clip_path(shot)} ({duration_of(clip_path(shot)):.2f}s)")
 
 
 if __name__ == "__main__":
