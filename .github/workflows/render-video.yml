@@ -36,10 +36,23 @@ jobs:
       - name: Install Node packages
         run: npm install --no-audit --no-fund
 
+      # Keeps successful AI results, so a later run only generates what is missing.
+      - uses: actions/cache/restore@v5
+        with:
+          path: .gen-cache
+          key: ai-shots-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ai-shots-
+
       - name: Generate three product shots
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: python scripts/generate_product_clip.py
+
+      - uses: actions/cache/save@v5
+        if: always() && hashFiles('.gen-cache/**') != ''
+        with:
+          path: .gen-cache
+          key: ai-shots-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Download soundtrack
         run: python scripts/generate_audio.py

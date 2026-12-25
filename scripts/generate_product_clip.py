@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""One master watch photo -> three 3.5 s vertical product shots of that same watch.
+"""One hero photo of a round watch -> two new camera angles -> three moving shots.
 
-Step A: assets/master.png         FLUX.1-schnell (kept if it already exists)
-Step B: assets/shot2.png, shot3.png  FLUX.1-Kontext edits of master.png (optional)
-Step C: public/shot{1,2,3}.mp4    1080x1920, 3.5 s each. A shot without its own
-                                  edited still animates master.png itself.
+Step A: assets/shot1.png            FLUX.1-schnell front hero photo
+Step B: assets/shot2.png, shot3.png FLUX.1-Kontext-Dev edits of shot1.png
+Step C: public/shot{1,2,3}.mp4      image-to-video, 1080x1920, 3.5 s each
 
-Every remote step has a fallback, and the run reports which one was used.
+Free ZeroGPU quota rarely covers a whole run, so every successful AI result is
+saved in .gen-cache/ and reused. Running again only generates what is missing.
+The run summary and release notes record each success and each exact error.
 """
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -21,45 +24,53 @@ from pathlib import Path
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
+CACHE = ROOT / ".gen-cache"
 TOKEN = os.environ.get("HF_TOKEN") or None
 
 WIDTH, HEIGHT, SECONDS = 768, 1344, 3.5
 GEN_TIMEOUT = int(os.environ.get("HF_TIMEOUT", "300"))
 SEED = 7
-MASTER = ROOT / "assets" / "master.png"
+MASTER = ROOT / "assets" / "shot1.png"
+KONTEXT = "black-forest-labs/FLUX.1-Kontext-Dev"
 
 MASTER_PROMPT = (
-    "CIRCULAR ROUND-FACED matte-black titanium smartwatch with a round glowing sapphire dial "
-    "and dark silicone strap on a dark reflective stone pedestal, dramatic studio rim lighting. "
-    "The round screen is a digital OLED display showing large glowing numerals 10:09 inside "
-    "thin concentric sapphire-blue rings. One side crown. Photorealistic commercial product "
-    "photography, whole watch centered, deep black background, sharp focus, no logos, no people."
+    "Front view hero photo of a circular round-faced matte-black titanium smartwatch with a "
+    "round glowing sapphire dial and dark silicone strap on a dark stone pedestal, dramatic "
+    "studio rim lighting. The round screen is a digital OLED display showing large glowing "
+    "numerals 10:09 inside thin concentric sapphire-blue rings. One machined side crown. "
+    "Photorealistic commercial product photography, whole watch centered, deep black "
+    "background, sharp focus, no logos, no people."
 )
-SAME = (
-    "Keep the exact same watch: identical circular case, bezel, crown, strap, screen design, "
-    "colors and materials. Keep the dark studio lighting."
-)
-KEEP = "the round watch keeps exactly the same shape and design, premium studio commercial"
 SHOTS = [
     {
         "name": "shot1",
         "edit": None,
-        "motion": f"slow wide dramatic camera orbit around the watch, {KEEP}",
+        "motion": "Dynamic cinematic orbital camera sweeping 90 degrees around the watch from "
+                  "front to side, dramatic studio rim light gliding across the glowing round "
+                  "sapphire glass.",
     },
     {
         "name": "shot2",
-        "edit": f"Move the camera to an extreme macro close-up of the round watch face. {SAME}",
-        "motion": f"smooth macro zoom-in onto the glowing round watch face, {KEEP}",
+        "edit": "Change the camera angle to an extreme macro 45-degree close-up of this exact "
+                "same round matte-black titanium smartwatch, focusing tightly on the curved "
+                "sapphire glass bezel and machined side crown, keeping the exact same watch "
+                "design and dark moody studio lighting.",
+        "motion": "Smooth FPV macro dolly camera gliding tightly over the brushed titanium "
+                  "bezel and glowing watch face, crisp bokeh and metallic reflections.",
     },
     {
         "name": "shot3",
-        "edit": f"Rotate the camera to a sleek three-quarter side profile view of the watch. {SAME}",
-        "motion": f"sleek low-angle lateral camera pan, soft light sweeping across the titanium bezel, {KEEP}",
+        "edit": "Rotate the camera 80 degrees to a sleek dramatic side-profile view of this "
+                "exact same round matte-black titanium smartwatch on the dark stone pedestal, "
+                "showcasing the ultra-thin titanium case and dark strap, keeping the exact "
+                "same watch design.",
+        "motion": "Sleek low-angle crane shot rising upward and orbiting around the side "
+                  "profile of the watch, luxury commercial lighting sweep.",
     },
 ]
 NEGATIVE_PROMPT = (
-    "warping, morphing, shape change, square case, deformed, extra objects, text overlay, "
-    "watermark, flicker, blurry, hands, lens flare, light streaks"
+    "warping, morphing, shape change, square case, deformed, extra watches, text overlay, "
+    "watermark, flicker, blurry, hands"
 )
 
 
@@ -68,7 +79,7 @@ def still_path(shot: dict) -> Path:
 
 
 def source_image(shot: dict) -> Path:
-    """The shot's own edited still if there is one, otherwise the master photo."""
+    """The shot's own keyframe if there is one, otherwise the hero photo."""
     return still_path(shot) if still_path(shot).exists() else MASTER
 
 
@@ -88,19 +99,63 @@ def log(message: str) -> None:
     print(message, flush=True)
 
 
-def report(step: str, source: str, is_fallback: bool) -> None:
-    line = f"{step}: {source}"
-    log(("::warning::" if is_fallback else "") + line)
-    entry = f"- {line}{' (fallback)' if is_fallback else ''}\n"
+def describe(error: BaseException) -> str:
+    """The exact error on one line, with the token removed (release notes are public)."""
+    title = getattr(error, "title", "")
+    text = f"{type(error).__name__}: {title + ': ' if title and title != 'Error' else ''}{error}"
+    if TOKEN:
+        text = text.replace(TOKEN, "***")
+    text = re.sub(r"<[^>]+>", " ", text)
+    return " ".join(text.split())[:600]
+
+
+def report(step: str, detail: str, warn: bool = False) -> None:
+    line = f"{step}: {detail}"
+    log(("::warning::" if warn else "") + line)
     notes = ROOT / "out" / "sources.md"  # becomes the release notes
     notes.parent.mkdir(exist_ok=True)
     for target in (notes, os.environ.get("GITHUB_STEP_SUMMARY")):
         if target:
             with open(target, "a", encoding="utf-8") as handle:
-                handle.write(entry)
+                handle.write(f"- {line}\n")
 
 
-# ---------------------------------------------------------------- Step A: master photo
+def cache_file(name: str, suffix: str, prompt: str, source: Path | None = None) -> Path:
+    """Changing the prompt or the source image gives a new cache entry."""
+    digest = hashlib.sha256(prompt.encode())
+    if source:
+        digest.update(source.read_bytes())
+    return CACHE / f"{name}-{digest.hexdigest()[:12]}{suffix}"
+
+
+def reuse(cached: Path, target: Path, step: str) -> bool:
+    if not cached.exists():
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(cached, target)
+    report(step, "SUCCEEDED in an earlier run, reused from cache")
+    return True
+
+
+def remember(result: Path, cached: Path) -> None:
+    CACHE.mkdir(exist_ok=True)
+    shutil.copyfile(result, cached)
+
+
+def check_token() -> None:
+    if not TOKEN:
+        report("HF_TOKEN", "not set, using anonymous Hugging Face quota", True)
+        return
+    try:
+        from huggingface_hub import whoami
+
+        whoami(token=TOKEN)
+        report("HF_TOKEN", "accepted by Hugging Face")
+    except Exception as error:
+        report("HF_TOKEN", f"check failed: {describe(error)}", True)
+
+
+# ---------------------------------------------------------------- Step A: hero photo
 
 def save_photo(image: Image.Image, path: Path) -> None:
     image = image.convert("RGB")
@@ -112,16 +167,15 @@ def save_photo(image: Image.Image, path: Path) -> None:
     image.save(path, "PNG")
 
 
-def run_image_space(space: str, target: Path, **arguments) -> None:
-    from gradio_client import Client
-
-    client = Client(space, token=TOKEN, verbose=False)
-    job = client.submit(api_name="/infer", **arguments)
+def wait_for(job):
     try:
-        result = job.result(timeout=GEN_TIMEOUT)
+        return job.result(timeout=GEN_TIMEOUT)
     except BaseException:
         job.cancel()
         raise
+
+
+def save_result_image(result, target: Path) -> None:
     item = result[0] if isinstance(result, (list, tuple)) else result
     if isinstance(item, dict):
         item = item.get("path") or item.get("url")
@@ -130,10 +184,13 @@ def run_image_space(space: str, target: Path, **arguments) -> None:
 
 
 def master_from_space() -> None:
-    run_image_space(
-        "black-forest-labs/FLUX.1-schnell", MASTER, prompt=MASTER_PROMPT, seed=SEED,
-        randomize_seed=False, width=WIDTH, height=HEIGHT, num_inference_steps=4,
-    )
+    from gradio_client import Client
+
+    client = Client("black-forest-labs/FLUX.1-schnell", token=TOKEN, verbose=False)
+    save_result_image(wait_for(client.submit(
+        api_name="/infer", prompt=MASTER_PROMPT, seed=SEED, randomize_seed=False,
+        width=WIDTH, height=HEIGHT, num_inference_steps=4,
+    )), MASTER)
 
 
 def master_from_inference_api() -> None:
@@ -210,58 +267,79 @@ def pillow_render() -> Image.Image:
     return img.resize((WIDTH, HEIGHT), Image.LANCZOS)
 
 
-def master_from_pillow() -> None:
-    save_photo(pillow_render(), MASTER)
-
-
-def ensure_master() -> None:
+def ensure_master() -> bool:
+    """Returns False when only the drawn placeholder is available."""
+    step = "shot1 keyframe"
     if MASTER.exists():
-        report("Master photo", "existing assets/master.png", False)
-        return
-    attempts = [
-        ("FLUX.1-schnell Space", master_from_space, False),
-        ("FLUX.1-schnell Inference API", master_from_inference_api, False),
-        ("Pillow drawn render", master_from_pillow, True),
-    ]
-    for name, function, is_fallback in attempts:
+        report(step, "using the existing assets/shot1.png")
+        return True
+    cached = cache_file("shot1", ".png", MASTER_PROMPT)
+    if reuse(cached, MASTER, step):
+        return True
+    for name, function in (("FLUX.1-schnell Space", master_from_space),
+                           ("FLUX.1-schnell Inference API", master_from_inference_api)):
         try:
-            log(f"Generating master photo with {name}...")
+            log(f"Generating the hero photo with {name}...")
             function()
-            report("Master photo", name, is_fallback)
-            return
-        except Exception as error:  # any remote failure moves on to the next option
-            log(f"  {name} failed: {type(error).__name__}: {str(error)[:300]}")
-    raise RuntimeError("could not create the master photo")
+            remember(MASTER, cached)
+            report(step, f"{name} SUCCEEDED")
+            return True
+        except Exception as error:
+            report(step, f"{name} FAILED: {describe(error)}", True)
+    save_photo(pillow_render(), MASTER)
+    report(step, "drawn placeholder used", True)
+    return False
 
 
-# ---------------------------------------------------------------- Step B: other angles
+# ---------------------------------------------------------------- Step B: camera angles
 
-def make_angles() -> None:
-    """Edit the master into new camera angles. Stops at the first failure."""
-    from gradio_client import handle_file
+def kontext_endpoint(client) -> tuple[str, list[dict]]:
+    """Read the Space's live API so parameter names are never guessed."""
+    endpoints = client.view_api(return_format="dict", print_info=False)["named_endpoints"]
+    for name in sorted(endpoints, key=lambda n: n != "/infer"):
+        parameters = endpoints[name]["parameters"]
+        names = [p.get("parameter_name") or "" for p in parameters]
+        if "prompt" in names and any(p.get("component") == "Image" for p in parameters):
+            log(f"Kontext live API: {name}({', '.join(names)})")
+            return name, parameters
+    raise RuntimeError(f"no image-edit endpoint, found {list(endpoints)}")
 
-    available = True
-    for shot in SHOTS:
-        if not shot["edit"]:
-            continue
-        step = f"{shot['name']} still"
+
+def kontext_edit(shot: dict) -> None:
+    from gradio_client import Client, handle_file
+
+    client = Client(KONTEXT, token=TOKEN, verbose=False)
+    api_name, parameters = kontext_endpoint(client)
+    wanted = {"prompt": shot["edit"], "seed": SEED, "randomize_seed": False,
+              "guidance_scale": 2.5, "steps": 28}
+    arguments = {}
+    for p in parameters:
+        name = p.get("parameter_name")
+        if p.get("component") == "Image":
+            arguments[name] = handle_file(str(MASTER))
+        elif name in wanted:
+            arguments[name] = wanted[name]
+        elif not p.get("parameter_has_default", False):
+            arguments[name] = None
+    save_result_image(wait_for(client.submit(api_name=api_name, **arguments)), still_path(shot))
+
+
+def make_keyframes() -> None:
+    for shot in SHOTS[1:]:
+        step = f"{shot['name']} keyframe"
         if still_path(shot).exists():
-            report(step, "existing file", False)
+            report(step, f"using the existing assets/{shot['name']}.png")
             continue
-        if available:
-            try:
-                log(f"Editing master.png for {shot['name']} with FLUX.1-Kontext...")
-                run_image_space(
-                    "black-forest-labs/FLUX.1-Kontext-Dev", still_path(shot),
-                    input_image=handle_file(str(MASTER)), prompt=shot["edit"], seed=SEED,
-                    randomize_seed=False, guidance_scale=2.5, steps=28,
-                )
-                report(step, "FLUX.1-Kontext edit of master.png", False)
-                continue
-            except Exception as error:
-                log(f"  Kontext failed: {type(error).__name__}: {str(error)[:300]}")
-                available = False
-        report(step, "Kontext unavailable, animating master.png", True)
+        cached = cache_file(shot["name"], ".png", shot["edit"], MASTER)
+        if reuse(cached, still_path(shot), step):
+            continue
+        try:
+            log(f"Editing shot1.png into {shot['name']}.png with FLUX.1-Kontext-Dev...")
+            kontext_edit(shot)
+            remember(still_path(shot), cached)
+            report(step, "FLUX.1-Kontext-Dev SUCCEEDED")
+        except Exception as error:
+            report(step, f"FLUX.1-Kontext-Dev FAILED, animating shot1.png: {describe(error)}", True)
 
 
 # ---------------------------------------------------------------- Step C: video
@@ -371,7 +449,7 @@ def video_from_ffmpeg(shot: dict) -> None:
     ease = f"{t}*{t}*(3-2*{t})"
     name, own_still = shot["name"], still_path(shot).exists()
     zoom, focus_x, focus_y = {
-        "shot1": (f"1+0.08*{ease}", f"(0.47+0.06*{ease})", "0.5"),            # wide drift
+        "shot1": (f"1+0.14*{ease}", f"(0.44+0.12*{ease})", "0.5"),            # push and drift
         "shot2": (f"1+0.12*{ease}" if own_still else f"1.3+0.6*{ease}",       # into the face
                   "0.5", "0.5" if own_still else "0.47"),
         "shot3": ("1.35", f"(0.38+0.24*{ease})", "0.55"),                     # lateral pan
@@ -383,22 +461,27 @@ def video_from_ffmpeg(shot: dict) -> None:
            "-frames:v", str(frames), *ENCODE, str(clip_path(shot)))
 
 
-def make_clip(shot: dict, dead: set[str]) -> None:
+def make_clip(shot: dict, dead: set[str], real_photo: bool) -> None:
     """`dead` carries Spaces that already failed for good, so later shots skip them."""
     clip_path(shot).parent.mkdir(parents=True, exist_ok=True)
     step = f"{shot['name']} video"
-    for space in VIDEO_SPACES:
+    cached = cache_file(shot["name"], ".mp4", shot["motion"], source_image(shot))
+    if reuse(cached, clip_path(shot), step):
+        return
+    # Never spend GPU quota animating the drawn placeholder.
+    for space in VIDEO_SPACES if real_photo else []:
         if space in dead:
             continue
         for attempt in (1, 2):
             try:
                 log(f"Animating {shot['name']} with {space} (attempt {attempt})...")
                 video_from_space(space, shot)
-                report(step, space, False)
+                remember(clip_path(shot), cached)
+                report(step, f"{space} SUCCEEDED")
                 return
             except Exception as error:
-                message = f"{type(error).__name__}: {str(error)[:300]}"
-                log(f"  failed: {message}")
+                message = describe(error)
+                report(step, f"{space} FAILED: {message}", True)
                 low = message.lower()
                 if "quota" in low or "runs limit" in low:
                     dead.update(VIDEO_SPACES)  # the quota is per account, not per Space
@@ -409,19 +492,19 @@ def make_clip(shot: dict, dead: set[str]) -> None:
                     break
                 time.sleep(5)
     video_from_ffmpeg(shot)
-    report(step, "ffmpeg camera move (no AI motion)", True)
+    report(step, "still-image camera move (no AI motion)", True)
 
 
 def main() -> None:
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         sys.exit("ffmpeg and ffprobe are required")
-    if not TOKEN:
-        log("::warning::HF_TOKEN is not set, using anonymous Hugging Face quota")
-    ensure_master()
-    make_angles()
+    check_token()
+    real_photo = ensure_master()
+    if real_photo:
+        make_keyframes()
     dead: set[str] = set()
     for shot in SHOTS:
-        make_clip(shot, dead)
+        make_clip(shot, dead, real_photo)
         log(f"Done: {clip_path(shot)} ({duration_of(clip_path(shot)):.2f}s)")
 
 

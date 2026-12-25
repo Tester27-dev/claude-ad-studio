@@ -1,7 +1,8 @@
 node_modules/
 out/
 __pycache__/
-# Generated on every run. Force-add your own assets/master.png to override the AI photo.
+# Generated on every run. Force-add your own assets/shot1.png to override the AI photo.
 public/*.mp4
 public/bgm.mp3
 assets/*.png
+.gen-cache/
