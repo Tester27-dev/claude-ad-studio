@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: render-${{ github.ref }}
@@ -47,11 +47,24 @@ jobs:
       - name: Type check
         run: npm run typecheck
 
+      # bt709 is needed for true limited-range yuv420p; without it the output is yuvj420p.
       - name: Render video
-        run: npx remotion render src/index.ts AdVideo out/ad-video.mp4
+        run: npx remotion render src/index.ts AdVideo out/ad-video.mp4 --codec=h264 --pixel-format=yuv420p --color-space=bt709
+
+      - name: Make iOS-friendly copy
+        run: ffmpeg -y -i out/ad-video.mp4 -c copy -movflags +faststart out/ad-video-ios.mp4
 
       - uses: actions/upload-artifact@v7
         with:
           name: ad-video-mp4
           path: out/ad-video.mp4
           if-no-files-found: error
+
+      - name: Publish MP4 to the latest-ad release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-ad
+          name: Latest ad
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: out/ad-video-ios.mp4
