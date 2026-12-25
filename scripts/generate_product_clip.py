@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One hero photo of a round watch -> two new camera angles -> three moving shots.
 
-Step A: assets/shot1.png            FLUX.1-schnell front hero photo
+Step A: assets/shot1.png            front hero photo (Pollinations first, no HF quota)
 Step B: assets/shot2.png, shot3.png FLUX.1-Kontext-Dev edits of shot1.png
 Step C: public/shot{1,2,3}.mp4      image-to-video, 1080x1920, 3.5 s each
 
@@ -12,6 +12,7 @@ The run summary and release notes record each success and each exact error.
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import re
 import shutil
@@ -19,6 +20,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
@@ -183,6 +187,28 @@ def save_result_image(result, target: Path) -> None:
         save_photo(image, target)
 
 
+def master_from_pollinations() -> None:
+    """Free FLUX endpoint that does not touch the Hugging Face quota."""
+    url = ("https://image.pollinations.ai/prompt/"
+           + urllib.parse.quote(MASTER_PROMPT, safe="")
+           + "?width=1080&height=1920&model=flux&nologo=true")
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 claude-ad-studio"})
+    for attempt in (1, 2, 3):
+        try:
+            with urllib.request.urlopen(request, timeout=180) as response:
+                data = response.read()
+            break
+        except (urllib.error.URLError, TimeoutError) as error:
+            # Shared runner IPs are often throttled for a short while.
+            if attempt == 3:
+                raise
+            log(f"  Pollinations attempt {attempt} failed ({error}), retrying...")
+            time.sleep(30 * attempt)
+    with Image.open(io.BytesIO(data)) as image:
+        log(f"  Pollinations returned {image.width}x{image.height}")
+        save_photo(image, MASTER)
+
+
 def master_from_space() -> None:
     from gradio_client import Client
 
@@ -276,7 +302,8 @@ def ensure_master() -> bool:
     cached = cache_file("shot1", ".png", MASTER_PROMPT)
     if reuse(cached, MASTER, step):
         return True
-    for name, function in (("FLUX.1-schnell Space", master_from_space),
+    for name, function in (("Pollinations FLUX (no HF quota)", master_from_pollinations),
+                           ("FLUX.1-schnell Space", master_from_space),
                            ("FLUX.1-schnell Inference API", master_from_inference_api)):
         try:
             log(f"Generating the hero photo with {name}...")
