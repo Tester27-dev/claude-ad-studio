@@ -41,9 +41,7 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: python scripts/generate_product_clip.py
 
-      - name: Generate soundtrack
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      - name: Download soundtrack
         run: python scripts/generate_audio.py
 
       - name: Type check
@@ -67,6 +65,7 @@ jobs:
         with:
           tag_name: latest-ad
           name: Latest ad
+          body_path: out/sources.md
           overwrite_files: true
           fail_on_unmatched_files: true
           files: out/ad-video-ios.mp4
